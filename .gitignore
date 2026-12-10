@@ -1,0 +1,27 @@
+# Python & virtual environment
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Build artifacts (PyInstaller)
+build/
+dist/
+*.spec
+
+# Sensitive real network inventory & exported deliverables
+examples/network_10_222_sample.json
+*.netmap
+*.vsdx
+*.drawio
+*.pdf
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
