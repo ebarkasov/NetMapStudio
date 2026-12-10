@@ -19,6 +19,8 @@
             <span class="badge-pill mono" id="proj-subnet">Нет активного скана</span>
             <span class="badge-pill mono hidden" id="proj-domain"></span>
             <span class="badge-pill hidden" id="proj-scanned-at"></span>
+            <span class="badge-pill dirty-pill hidden" id="proj-dirty-badge" title="В проекте есть несохранённые изменения">● Не сохранено</span>
+            <span class="badge-pill hidden" id="proj-autosave-badge" title="Черновик сохранён автоматически"></span>
           </div>
         </div>
       </div>
@@ -40,15 +42,32 @@
           </div>
         </div>
 
-        <button class="btn" onclick="openProjectFile()" title="Открыть .json, зашифрованный .netmap или импортировать .html для редактирования">📂 Открыть / HTML</button>
+        <div class="dropdown">
+          <button class="btn" onclick="toggleMenu('open-menu', event)" title="Открыть проект или выбрать из недавних">📂 Открыть ▾</button>
+          <div id="open-menu" class="dropdown-menu hidden" style="min-width:270px;">
+            <button class="dropdown-item" onclick="openProjectFile()"><span>📂 Открыть файл…</span><span class="ext">Ctrl+O</span></button>
+            <button class="dropdown-item" onclick="importHtmlProject()"><span>🌐 Импорт HTML-схемы…</span><span class="ext">.html</span></button>
+            <div class="dropdown-sep"></div>
+            <div class="dropdown-header">
+              <span>Недавние проекты</span>
+              <button class="dropdown-clear-btn hidden" id="recent-menu-clear-btn" onclick="clearRecentProjects(event)">Очистить</button>
+            </div>
+            <div id="recent-menu-list" class="recent-menu-list"></div>
+          </div>
+        </div>
         <button class="btn" onclick="mergeProjectFile()" title="Объединить вторую сеть (.json / .netmap / .html) в одну таблицу и схему (напр. 10.222 + 192.168)">➕ Объединить</button>
 
         <div class="dropdown">
-          <button class="btn" onclick="toggleMenu('save-menu', event)">💾 Сохранить ▾</button>
-          <div id="save-menu" class="dropdown-menu hidden">
-            <button class="dropdown-item" onclick="saveProjectFile(false)"><span>Проект JSON (обычный)</span><span class="ext">.json</span></button>
-            <button class="dropdown-item" onclick="saveProjectFile(true)"><span>Проект JSON (без паролей)</span><span class="ext">.json</span></button>
+          <button class="btn" id="save-menu-btn" onclick="toggleMenu('save-menu', event)">💾 Сохранить ▾</button>
+          <div id="save-menu" class="dropdown-menu hidden" style="min-width:240px;">
+            <button class="dropdown-item" id="save-direct-item" onclick="quickSaveProject()"><span>💾 Сохранить</span><span class="ext">Ctrl+S</span></button>
+            <button class="dropdown-item" onclick="saveProjectFile(false)"><span>Сохранить как JSON…</span><span class="ext">.json</span></button>
+            <button class="dropdown-item" onclick="saveProjectFile(true)"><span>JSON без паролей…</span><span class="ext">.json</span></button>
             <button class="dropdown-item" onclick="openEncryptSaveModal()"><span>🔒 Зашифрованный (AES-256)</span><span class="ext">.netmap</span></button>
+            <div class="dropdown-sep"></div>
+            <label class="checkbox-row" style="padding:6px 8px;font-size:11px;color:var(--muted-foreground);" onclick="event.stopPropagation()">
+              <input type="checkbox" id="autosave-enabled-toggle" checked onchange="toggleAutosaveEnabled(this.checked)" /> Автосохранение черновика
+            </label>
           </div>
         </div>
 
@@ -109,6 +128,18 @@
         </div>
       </div>
 
+      <!-- Auto-Save Recovery Banner (shown on startup if unsaved draft exists) -->
+      <div id="autosave-recovery-banner" class="recovery-banner hidden">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <b>🛡 Обнаружен черновик автосохранения:</b>
+          <span id="autosave-recovery-text"></span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button class="btn btn-sm btn-primary" onclick="restoreAutosaveDraft()">↺ Восстановить</button>
+          <button class="btn btn-sm btn-danger" onclick="discardAutosaveDraft()">✕ Удалить черновик</button>
+        </div>
+      </div>
+
       <!-- Diff Status Banner (hidden until comparison active) -->
       <div id="diff-banner" class="diff-banner hidden">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -135,6 +166,13 @@
           <button class="btn" onclick="createNewEmptyProject()">✨ Создать схему вручную</button>
           <button class="btn" onclick="importHtmlProject()">🌐 Импорт HTML для редактирования</button>
           <button class="btn" onclick="openProjectFile()">📂 Открыть проект (.json / .netmap)</button>
+        </div>
+        <div id="welcome-recent-box" class="recent-box hidden">
+          <div class="recent-box-head">
+            <span>🕒 Недавние проекты</span>
+            <button class="btn btn-sm" onclick="clearRecentProjects()">Очистить список</button>
+          </div>
+          <div id="welcome-recent-list" class="recent-list"></div>
         </div>
       </div>
 
@@ -702,6 +740,29 @@
       </div>
       <div class="modal-foot">
         <button class="btn" onclick="closeModal('modal-network-editor')">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Unsaved Changes Confirmation on Window Close -->
+  <div id="modal-unsaved" class="modal-backdrop hidden">
+    <div class="modal" style="width:460px;">
+      <div class="modal-head">
+        <h3>⚠ Несохранённые изменения</h3>
+        <button class="btn btn-sm" onclick="closeModal('modal-unsaved')">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="unsaved-modal-desc" style="margin:0;color:var(--foreground);font-size:13px;">
+          В текущем проекте есть несохранённые изменения. Сохранить перед выходом?
+        </p>
+        <p style="margin:0;color:var(--muted-foreground);font-size:11px;">
+          Если выйти без сохранения, несохранённые правки и временный черновик будут удалены.
+        </p>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal('modal-unsaved')">Отмена</button>
+        <button class="btn btn-danger" onclick="discardAndCloseWindow()">Выйти без сохранения</button>
+        <button class="btn btn-primary" onclick="saveAndCloseWindow()">💾 Сохранить и выйти</button>
       </div>
     </div>
   </div>

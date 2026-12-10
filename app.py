@@ -47,6 +47,10 @@ from netmap.pro_exporters import (
     strip_passwords,
 )
 from netmap.scanner import scan_network
+from netmap.storage import AppStorage
+
+
+BASE_WINDOW_TITLE = "NetMap Studio by Barkasov"
 
 
 def resource_path(rel_path: str) -> str:
@@ -56,28 +60,130 @@ def resource_path(rel_path: str) -> str:
 
 
 class NetMapAPI:
-    def __init__(self, initial_project_path: str = None):
+    def __init__(self, initial_project_path: str = None, storage_dir: str = None):
         self._window = None
         self._scan_cancel = threading.Event()
         self._scan_thread = None
         self._initial_project_path = initial_project_path
         self._pending_encrypted_path = None
+        self._storage = AppStorage(data_dir=storage_dir)
+        self._is_dirty = False
+        self._force_close = False
+        self._active_netmap_password = None
+        self._active_project_path = None
 
     def attach_window(self, window):
         self._window = window
+        events = getattr(window, "events", None)
+        closing = getattr(events, "closing", None)
+        if closing is not None:
+            try:
+                closing += self._on_window_closing
+            except Exception:
+                pass
+
+    def _on_window_closing(self):
+        if self._force_close or not self._is_dirty or getattr(self._window, "hidden", False):
+            return True
+        if self._window is not None:
+            def notify_js():
+                try:
+                    self._window.evaluate_js("window.__onCloseRequested && window.__onCloseRequested()")
+                except Exception:
+                    pass
+            threading.Thread(target=notify_js, daemon=True).start()
+        return False
+
+    def set_dirty_state(self, is_dirty: bool, title: str = "", file_path: str = ""):
+        self._is_dirty = bool(is_dirty)
+        if file_path is not None:
+            self._active_project_path = file_path or None
+        clean_title = (title or "").strip()
+        prefix = "* " if self._is_dirty else ""
+        if clean_title and clean_title != BASE_WINDOW_TITLE:
+            win_title = f"{prefix}{clean_title} — {BASE_WINDOW_TITLE}"
+        else:
+            win_title = f"{prefix}{BASE_WINDOW_TITLE} — Схема сети L2/L3"
+
+        if self._window is not None and not getattr(self._window, "hidden", False):
+            events = getattr(self._window, "events", None)
+            shown = getattr(events, "shown", None)
+            if shown is None or shown.is_set():
+                try:
+                    self._window.set_title(win_title)
+                except Exception:
+                    pass
+        return {"ok": True, "title": win_title, "dirty": self._is_dirty}
+
+    def confirm_close_window(self, clear_draft: bool = True):
+        self._force_close = True
+        self._is_dirty = False
+        if clear_draft:
+            self._storage.clear_autosave()
+        if self._window is not None:
+            def do_destroy():
+                try:
+                    self._window.destroy()
+                except Exception:
+                    pass
+            threading.Thread(target=do_destroy, daemon=True).start()
+        return {"ok": True}
+
+    def get_initial_project_path(self):
+        return self._initial_project_path if (self._initial_project_path and os.path.isfile(self._initial_project_path)) else ""
 
     def get_initial_project(self):
         if self._initial_project_path and os.path.isfile(self._initial_project_path):
             try:
                 if self._initial_project_path.lower().endswith((".html", ".htm")):
-                    return self._load_html_project(self._initial_project_path)
+                    proj = self._load_html_project(self._initial_project_path)
+                    self._storage.add_recent(self._initial_project_path, proj)
+                    return proj
                 raw = open(self._initial_project_path, "rb").read()
                 if is_encrypted_blob(raw):
                     return None
-                return ensure_project_subnets(json.loads(raw.decode("utf-8")))
+                proj = ensure_project_subnets(json.loads(raw.decode("utf-8")))
+                self._storage.add_recent(self._initial_project_path, proj)
+                return proj
             except Exception:
                 return None
         return None
+
+    # ---- Recent Projects & Auto-Save Drafts ----
+    def get_recent_projects(self):
+        return self._storage.list_recent()
+
+    def remove_recent_project(self, path: str):
+        return self._storage.remove_recent(path)
+
+    def clear_recent_projects(self):
+        return self._storage.clear_recent()
+
+    def autosave_project(self, project: dict, source_path: str = "", is_encrypted: bool = False):
+        try:
+            return self._storage.save_autosave(
+                project,
+                source_path=source_path or "",
+                is_encrypted=bool(is_encrypted),
+                password=self._active_netmap_password if is_encrypted else None,
+            )
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def get_autosave_info(self):
+        return self._storage.get_autosave_info()
+
+    def restore_autosave(self, password: str = None):
+        res = self._storage.load_autosave(password=password)
+        if res.get("project"):
+            if res.get("encrypted") and password:
+                self._active_netmap_password = password
+            elif not res.get("encrypted"):
+                self._active_netmap_password = None
+        return res
+
+    def discard_autosave(self):
+        return self._storage.clear_autosave()
 
     def _load_html_project(self, path: str) -> dict:
         """Import a NetMap Studio HTML, legacy JS topology HTML (network_10_222 / tar_nvup), or HTML table."""
@@ -259,6 +365,27 @@ class NetMapAPI:
             return res[0] if res else None
         return str(res)
 
+    def _open_project_from_path(self, path: str) -> dict:
+        if not path or not os.path.isfile(path):
+            return {"error": f"Файл не найден: {path}", "missing": True}
+        try:
+            if path.lower().endswith((".html", ".htm")):
+                proj = self._load_html_project(path)
+                self._active_netmap_password = None
+                recent = self._storage.add_recent(path, proj)
+                return {"project": proj, "path": path, "importedHtml": True, "recent": recent}
+            with open(path, "rb") as f:
+                raw = f.read()
+            if is_encrypted_blob(raw):
+                self._pending_encrypted_path = path
+                return {"needsPassword": True, "path": path, "mode": "open"}
+            proj = ensure_project_subnets(json.loads(raw.decode("utf-8")))
+            self._active_netmap_password = None
+            recent = self._storage.add_recent(path, proj)
+            return {"project": proj, "path": path, "recent": recent}
+        except Exception as e:
+            return {"error": str(e)}
+
     # ---- Open / Save (Plain JSON, AES-256 .netmap, and HTML Import!) ----
     def open_project(self):
         path = self._dialog_first(self._window.create_file_dialog(
@@ -273,18 +400,10 @@ class NetMapAPI:
         ))
         if not path:
             return {"cancelled": True}
-        try:
-            if path.lower().endswith((".html", ".htm")):
-                proj = self._load_html_project(path)
-                return {"project": proj, "path": path, "importedHtml": True}
-            raw = open(path, "rb").read()
-            if is_encrypted_blob(raw):
-                self._pending_encrypted_path = path
-                return {"needsPassword": True, "path": path, "mode": "open"}
-            proj = ensure_project_subnets(json.loads(raw.decode("utf-8")))
-            return {"project": proj, "path": path}
-        except Exception as e:
-            return {"error": str(e)}
+        return self._open_project_from_path(path)
+
+    def open_project_by_path(self, path: str):
+        return self._open_project_from_path(path)
 
     def import_html_file(self):
         path = self._dialog_first(self._window.create_file_dialog(
@@ -296,7 +415,9 @@ class NetMapAPI:
             return {"cancelled": True}
         try:
             proj = self._load_html_project(path)
-            return {"project": proj, "path": path, "importedHtml": True}
+            self._active_netmap_password = None
+            recent = self._storage.add_recent(path, proj)
+            return {"project": proj, "path": path, "importedHtml": True, "recent": recent}
         except Exception as e:
             return {"error": str(e)}
 
@@ -314,7 +435,35 @@ class NetMapAPI:
                 res = merge_projects(current_project, proj)
                 res["path"] = path
                 return res
-            return {"project": proj, "path": path}
+            self._active_netmap_password = password
+            recent = self._storage.add_recent(path, proj)
+            return {"project": proj, "path": path, "encrypted": True, "recent": recent}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def save_project_direct(self, project: dict, path: str, strip_creds: bool = False):
+        if not path:
+            return {"error": "Путь к файлу не указан"}
+        try:
+            if path.lower().endswith(".netmap"):
+                if not self._active_netmap_password:
+                    return {"needsPassword": True, "path": path}
+                blob = encrypt_project(project, self._active_netmap_password)
+                with open(path, "wb") as f:
+                    f.write(blob)
+                self._storage.clear_autosave()
+                recent = self._storage.add_recent(path, project)
+                return {"path": path, "encrypted": True, "recent": recent}
+
+            work = strip_passwords(project) if strip_creds else project
+            if not path.lower().endswith(".json"):
+                path += ".json"
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(work, f, ensure_ascii=False, indent=2)
+            self._active_netmap_password = None
+            self._storage.clear_autosave()
+            recent = self._storage.add_recent(path, work)
+            return {"path": path, "encrypted": False, "recent": recent}
         except Exception as e:
             return {"error": str(e)}
 
@@ -333,7 +482,11 @@ class NetMapAPI:
         try:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(work, f, ensure_ascii=False, indent=2)
-            return {"path": path}
+            if not strip_creds:
+                self._active_netmap_password = None
+                self._storage.clear_autosave()
+            recent = self._storage.add_recent(path, work)
+            return {"path": path, "recent": recent}
         except Exception as e:
             return {"error": str(e)}
 
@@ -352,7 +505,10 @@ class NetMapAPI:
             blob = encrypt_project(project, password)
             with open(path, "wb") as f:
                 f.write(blob)
-            return {"path": path}
+            self._active_netmap_password = password
+            self._storage.clear_autosave()
+            recent = self._storage.add_recent(path, project)
+            return {"path": path, "encrypted": True, "recent": recent}
         except Exception as e:
             return {"error": str(e)}
 

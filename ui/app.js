@@ -49,6 +49,16 @@ let selectedTableIds = new Set();
 let editingManualLinkId = null;
 let pendingNetDeleteCidr = null;
 let pendingNodeDeleteId = null;
+let IS_DIRTY = false;
+let CLEAN_PROJECT_SNAPSHOT = null;
+let CURRENT_PROJECT_PATH = '';
+let CURRENT_PROJECT_FORMAT = ''; // 'json' | 'netmap' | ''
+let RECENT_PROJECTS = [];
+let AUTOSAVE_ENABLED = true;
+let autosaveDebounceTimer = null;
+let autosaveIntervalTimer = null;
+let pendingAutosaveInfo = null;
+let closeAfterEncryptSave = false;
 const SUBNET_COLORS = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)', 'var(--chart-6)'];
 
 function pushUndoSnapshot() {
@@ -57,6 +67,7 @@ function pushUndoSnapshot() {
   if (UNDO_STACK.length > MAX_UNDO) UNDO_STACK.shift();
   REDO_STACK = [];
   updateUndoRedoButtons();
+  markProjectDirty();
 }
 
 function resetUndoHistory() {
@@ -78,6 +89,7 @@ async function undoProject() {
   PROJECT = JSON.parse(UNDO_STACK.pop());
   selectedTableIds.clear();
   updateUndoRedoButtons();
+  syncDirtyWithSnapshot();
   await refreshLayoutAndRender(true);
   showToast('Действие отменено (Undo)');
 }
@@ -88,8 +100,309 @@ async function redoProject() {
   PROJECT = JSON.parse(REDO_STACK.pop());
   selectedTableIds.clear();
   updateUndoRedoButtons();
+  syncDirtyWithSnapshot();
   await refreshLayoutAndRender(true);
   showToast('Действие возвращено (Redo)');
+}
+
+// ======================== DIRTY STATE, AUTO-SAVE & RECENT PROJECTS ========================
+
+function getBaseProjectTitle() {
+  return (PROJECT && PROJECT.meta && PROJECT.meta.title) ? PROJECT.meta.title : 'NetMap Studio by Barkasov';
+}
+
+function updateProjectTitleUi() {
+  const baseTitle = getBaseProjectTitle();
+  const titleEl = document.getElementById('proj-title');
+  if (titleEl) titleEl.textContent = (IS_DIRTY && PROJECT ? '* ' : '') + baseTitle;
+  const dirtyBadge = document.getElementById('proj-dirty-badge');
+  if (dirtyBadge) dirtyBadge.classList.toggle('hidden', !(IS_DIRTY && PROJECT));
+  const saveBtn = document.getElementById('save-menu-btn');
+  if (saveBtn) saveBtn.classList.toggle('btn-dirty', !!(IS_DIRTY && PROJECT));
+  const directItem = document.getElementById('save-direct-item');
+  if (directItem) {
+    const fileLabel = CURRENT_PROJECT_PATH ? CURRENT_PROJECT_PATH.split(/[\\/]/).pop() : '';
+    const titleSpan = directItem.querySelector('span:first-child');
+    if (titleSpan) {
+      titleSpan.textContent = (fileLabel && (CURRENT_PROJECT_FORMAT === 'json' || CURRENT_PROJECT_FORMAT === 'netmap'))
+        ? `💾 Сохранить (${fileLabel})`
+        : '💾 Сохранить';
+    }
+  }
+  const docPrefix = (IS_DIRTY && PROJECT) ? '* ' : '';
+  document.title = baseTitle !== 'NetMap Studio by Barkasov'
+    ? `${docPrefix}${baseTitle} — NetMap Studio by Barkasov`
+    : `${docPrefix}NetMap Studio by Barkasov — Топология сети L2/L3`;
+}
+
+function setDirtyState(dirty) {
+  IS_DIRTY = !!(dirty && PROJECT);
+  updateProjectTitleUi();
+  if (api()) {
+    api().set_dirty_state(IS_DIRTY, getBaseProjectTitle(), CURRENT_PROJECT_PATH).catch(() => {});
+  }
+  if (IS_DIRTY) {
+    if (AUTOSAVE_ENABLED) scheduleAutosave();
+  } else {
+    clearTimeout(autosaveDebounceTimer);
+    autosaveDebounceTimer = null;
+    const asBadge = document.getElementById('proj-autosave-badge');
+    if (asBadge) asBadge.classList.add('hidden');
+  }
+}
+
+function markProjectDirty() {
+  if (!PROJECT) return;
+  setDirtyState(true);
+}
+
+function markProjectClean(path = null, format = null) {
+  if (path !== null) CURRENT_PROJECT_PATH = path || '';
+  if (format !== null) CURRENT_PROJECT_FORMAT = format || '';
+  CLEAN_PROJECT_SNAPSHOT = PROJECT ? JSON.stringify(PROJECT) : null;
+  setDirtyState(false);
+}
+
+function syncDirtyWithSnapshot() {
+  if (!PROJECT) { setDirtyState(false); return; }
+  const isDirty = !CLEAN_PROJECT_SNAPSHOT || JSON.stringify(PROJECT) !== CLEAN_PROJECT_SNAPSHOT;
+  setDirtyState(isDirty);
+}
+
+function scheduleAutosave(delayMs = 12000) {
+  if (!AUTOSAVE_ENABLED || !IS_DIRTY || !PROJECT) return;
+  clearTimeout(autosaveDebounceTimer);
+  autosaveDebounceTimer = setTimeout(() => { runAutosaveNow(); }, delayMs);
+}
+
+async function runAutosaveNow() {
+  if (!AUTOSAVE_ENABLED || !IS_DIRTY || !PROJECT || !api()) return null;
+  try {
+    const res = await api().autosave_project(PROJECT, CURRENT_PROJECT_PATH, CURRENT_PROJECT_FORMAT === 'netmap');
+    if (res && res.ok) {
+      const asBadge = document.getElementById('proj-autosave-badge');
+      if (asBadge) {
+        asBadge.textContent = `Автосохр. ${res.savedTime || ''}`.trim();
+        asBadge.classList.remove('hidden');
+      }
+    }
+    return res;
+  } catch (_) {
+    return null;
+  }
+}
+
+function toggleAutosaveEnabled(enabled) {
+  AUTOSAVE_ENABLED = !!enabled;
+  try { localStorage.setItem('netmap_autosave_enabled', AUTOSAVE_ENABLED ? '1' : '0'); } catch (_) {}
+  const cb = document.getElementById('autosave-enabled-toggle');
+  if (cb) cb.checked = AUTOSAVE_ENABLED;
+  if (AUTOSAVE_ENABLED && IS_DIRTY && PROJECT) {
+    scheduleAutosave(2000);
+    showToast('Автосохранение черновика включено');
+  } else if (!AUTOSAVE_ENABLED) {
+    clearTimeout(autosaveDebounceTimer);
+    showToast('Автосохранение черновика отключено');
+  }
+}
+
+function renderAutosaveRecoveryBanner(info) {
+  pendingAutosaveInfo = info && info.exists ? info : null;
+  const banner = document.getElementById('autosave-recovery-banner');
+  const txt = document.getElementById('autosave-recovery-text');
+  if (!banner || !txt) return;
+  if (!pendingAutosaveInfo) {
+    banner.classList.add('hidden');
+    return;
+  }
+  const lock = pendingAutosaveInfo.encrypted ? '🔒 ' : '';
+  const sub = pendingAutosaveInfo.subnet ? ` · ${pendingAutosaveInfo.subnet}` : '';
+  const cnt = Number(pendingAutosaveInfo.nodesCount || 0);
+  const ts = pendingAutosaveInfo.savedAt ? ` · ${pendingAutosaveInfo.savedAt}` : '';
+  txt.textContent = `${lock}«${pendingAutosaveInfo.title || 'Черновик'}» (${cnt} узлов${sub}${ts})`;
+  banner.classList.remove('hidden');
+}
+
+async function restoreAutosaveDraft() {
+  if (!api()) return;
+  const res = await api().restore_autosave();
+  if (res.needsPassword) {
+    pwdModalMode = 'decrypt-autosave';
+    document.getElementById('pwd-modal-title').textContent = '🔒 Восстановить зашифрованный черновик';
+    document.getElementById('pwd-modal-desc').textContent = 'Черновик автосохранения зашифрован (AES-256). Введите мастер-пароль:';
+    document.getElementById('master-pwd-input').value = '';
+    document.getElementById('modal-password').classList.remove('hidden');
+    return;
+  }
+  if (res.error) { showToast(`Ошибка восстановления: ${res.error}`); return; }
+  await applyRestoredAutosave(res);
+}
+
+async function applyRestoredAutosave(res) {
+  PROJECT = res.project;
+  LIVE_STATUS = {};
+  DIFF_DATA = null;
+  selectedTableIds.clear();
+  resetUndoHistory();
+  document.getElementById('diff-banner').classList.add('hidden');
+  CURRENT_PROJECT_PATH = res.sourcePath || '';
+  CURRENT_PROJECT_FORMAT = res.encrypted
+    ? 'netmap'
+    : (CURRENT_PROJECT_PATH.toLowerCase().endsWith('.json') ? 'json' : '');
+  CLEAN_PROJECT_SNAPSHOT = null;
+  renderAutosaveRecoveryBanner(null);
+  setDirtyState(true);
+  await refreshLayoutAndRender(false);
+  showToast(`Черновик восстановлен (${PROJECT.nodes.length} узлов) — не забудьте сохранить`);
+}
+
+async function discardAutosaveDraft() {
+  if (api()) await api().discard_autosave();
+  renderAutosaveRecoveryBanner(null);
+  showToast('Черновик автосохранения удалён');
+}
+
+function renderRecentProjects(list) {
+  RECENT_PROJECTS = Array.isArray(list) ? list : [];
+
+  // 1. Dropdown list inside "Открыть ▾"
+  const menuList = document.getElementById('recent-menu-list');
+  const clearBtn = document.getElementById('recent-menu-clear-btn');
+  if (clearBtn) clearBtn.classList.toggle('hidden', RECENT_PROJECTS.length === 0);
+  if (menuList) {
+    if (!RECENT_PROJECTS.length) {
+      menuList.innerHTML = '<div style="padding:6px 10px;font-size:11px;color:var(--muted-foreground);">Список пока пуст</div>';
+    } else {
+      menuList.innerHTML = RECENT_PROJECTS.map((item, idx) => {
+        const extTag = item.format === 'netmap' ? '🔒 .netmap' : (item.format === 'html' ? '.html' : '.json');
+        const subLine = `${item.basename || ''}${item.nodesCount ? ` · ${item.nodesCount} узлов` : ''}${item.exists === false ? ' · не найден' : ''}`;
+        return `
+          <div class="recent-menu-row">
+            <button class="dropdown-item" title="${esc(item.path)}" onclick="openRecentProject(${idx})" ${item.exists === false ? 'style="opacity:0.55;"' : ''}>
+              <span class="recent-item-main">
+                <span class="recent-item-title">${esc(item.title || item.basename)}</span>
+                <span class="recent-item-sub mono">${esc(subLine)}</span>
+              </span>
+              <span class="ext">${esc(extTag)}</span>
+            </button>
+            <button class="recent-remove-btn" title="Убрать из недавних" onclick="removeRecentProject(${idx}, event)">✕</button>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
+  // 2. Welcome screen card list
+  const welcomeBox = document.getElementById('welcome-recent-box');
+  const welcomeList = document.getElementById('welcome-recent-list');
+  if (welcomeBox && welcomeList) {
+    if (!RECENT_PROJECTS.length) {
+      welcomeBox.classList.add('hidden');
+      welcomeList.innerHTML = '';
+    } else {
+      welcomeBox.classList.remove('hidden');
+      welcomeList.innerHTML = RECENT_PROJECTS.slice(0, 6).map((item, idx) => {
+        const extTag = item.format === 'netmap' ? '🔒 .netmap' : (item.format === 'html' ? '.html' : '.json');
+        const metaLine = `${item.subnet || item.basename}${item.nodesCount ? ` · ${item.nodesCount} узлов` : ''}${item.exists === false ? ' · файл удалён' : ''}`;
+        return `
+          <div class="recent-card${item.exists === false ? ' missing' : ''}" title="${esc(item.path)}" onclick="openRecentProject(${idx})">
+            <div class="recent-item-main">
+              <div class="recent-item-title">${esc(item.title || item.basename)}</div>
+              <div class="recent-item-sub mono">${esc(metaLine)}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+              <span class="badge-pill mono">${esc(extTag)}</span>
+              <button class="recent-remove-btn" title="Убрать из списка" onclick="removeRecentProject(${idx}, event)">✕</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+}
+
+async function loadRecentProjects() {
+  if (!api()) return;
+  try {
+    const list = await api().get_recent_projects();
+    renderRecentProjects(list);
+  } catch (_) {}
+}
+
+async function openRecentProject(idx) {
+  document.getElementById('open-menu')?.classList.add('hidden');
+  const item = RECENT_PROJECTS[idx];
+  if (!item || !api()) return;
+  const res = await api().open_project_by_path(item.path);
+  if (res.needsPassword) {
+    pwdModalMode = 'decrypt-open';
+    document.getElementById('pwd-modal-title').textContent = '🔒 Открыть зашифрованный проект (.netmap)';
+    document.getElementById('pwd-modal-desc').textContent = `Файл ${res.path} защищён AES-256. Введите мастер-пароль:`;
+    document.getElementById('master-pwd-input').value = '';
+    document.getElementById('modal-password').classList.remove('hidden');
+    return;
+  }
+  if (res.error) {
+    showToast(res.error);
+    await loadRecentProjects();
+    return;
+  }
+  PROJECT = res.project;
+  LIVE_STATUS = {};
+  DIFF_DATA = null;
+  selectedTableIds.clear();
+  resetUndoHistory();
+  document.getElementById('diff-banner').classList.add('hidden');
+  const fmt = res.importedHtml ? '' : (res.path.toLowerCase().endsWith('.netmap') ? 'netmap' : 'json');
+  markProjectClean(res.importedHtml ? '' : res.path, fmt);
+  if (res.recent) renderRecentProjects(res.recent);
+  await refreshLayoutAndRender(false);
+  showToast(res.importedHtml ? `HTML импортирован (${PROJECT.nodes.length} узлов)` : `Проект открыт (${PROJECT.nodes.length} узлов)`);
+}
+
+async function removeRecentProject(idx, e) {
+  if (e) e.stopPropagation();
+  const item = RECENT_PROJECTS[idx];
+  if (!item || !api()) return;
+  const list = await api().remove_recent_project(item.path);
+  renderRecentProjects(list);
+}
+
+async function clearRecentProjects(e) {
+  if (e) e.stopPropagation();
+  if (!api()) return;
+  const list = await api().clear_recent_projects();
+  renderRecentProjects(list);
+  showToast('Список недавних проектов очищен');
+}
+
+window.__onCloseRequested = function() {
+  const desc = document.getElementById('unsaved-modal-desc');
+  if (desc) {
+    desc.textContent = `В проекте «${getBaseProjectTitle()}» есть несохранённые изменения. Сохранить перед выходом?`;
+  }
+  document.getElementById('modal-unsaved')?.classList.remove('hidden');
+};
+
+async function saveAndCloseWindow() {
+  closeModal('modal-unsaved');
+  if (!api()) return;
+  if (CURRENT_PROJECT_FORMAT === 'netmap' && !CURRENT_PROJECT_PATH) {
+    closeAfterEncryptSave = true;
+    openEncryptSaveModal();
+    return;
+  }
+  const ok = await quickSaveProject();
+  if (ok) {
+    await api().confirm_close_window(true);
+  }
+}
+
+async function discardAndCloseWindow() {
+  closeModal('modal-unsaved');
+  if (!api()) return;
+  IS_DIRTY = false;
+  await api().confirm_close_window(true);
 }
 
 function inferSubnetJs(n) {
@@ -217,7 +530,7 @@ function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
 
 function toggleMenu(id, e) {
   e.stopPropagation();
-  ['tools-menu', 'save-menu', 'export-menu'].forEach(mid => {
+  ['tools-menu', 'open-menu', 'save-menu', 'export-menu'].forEach(mid => {
     const el = document.getElementById(mid);
     if (!el) return;
     if (mid === id) el.classList.toggle('hidden');
@@ -226,20 +539,30 @@ function toggleMenu(id, e) {
 }
 
 document.addEventListener('click', () => {
-  ['tools-menu', 'save-menu', 'export-menu'].forEach(mid => document.getElementById(mid)?.classList.add('hidden'));
+  ['tools-menu', 'open-menu', 'save-menu', 'export-menu'].forEach(mid => document.getElementById(mid)?.classList.add('hidden'));
 });
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !scanRunning) {
     ['modal-scan', 'modal-hypervisor', 'modal-manual-link', 'modal-password', 'modal-diff',
-     'modal-terminal', 'modal-paste-creds', 'modal-add-node', 'modal-bulk-edit', 'modal-hidden', 'modal-network-editor'].forEach(closeModal);
+     'modal-terminal', 'modal-paste-creds', 'modal-add-node', 'modal-bulk-edit', 'modal-hidden',
+     'modal-network-editor', 'modal-unsaved'].forEach(closeModal);
   }
   const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
   const inInput = tag === 'input' || tag === 'textarea' || tag === 'select';
-  if (!inInput && (e.ctrlKey || e.metaKey)) {
+  if (e.ctrlKey || e.metaKey) {
     const k = e.key.toLowerCase();
-    if (k === 'z' && !e.shiftKey) { e.preventDefault(); undoProject(); }
-    else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redoProject(); }
+    if (k === 's') {
+      e.preventDefault();
+      if (e.shiftKey) saveProjectFile(false);
+      else quickSaveProject();
+      return;
+    }
+    if (!inInput) {
+      if (k === 'o') { e.preventDefault(); openProjectFile(); }
+      else if (k === 'z' && !e.shiftKey) { e.preventDefault(); undoProject(); }
+      else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redoProject(); }
+    }
   }
 });
 
@@ -259,7 +582,7 @@ async function refreshLayoutAndRender(keepSelection = true) {
   }
 
   const m = PROJECT.meta || {};
-  document.getElementById('proj-title').textContent = m.title || 'NetMap Studio by Barkasov';
+  updateProjectTitleUi();
   document.getElementById('proj-subnet').textContent = m.subnet || 'Локальная сеть';
   const domEl = document.getElementById('proj-domain');
   if (m.domain) { domEl.textContent = m.domain; domEl.classList.remove('hidden'); } else { domEl.classList.add('hidden'); }
@@ -1222,6 +1545,7 @@ async function runHypervisorEnrich() {
   try {
     const res = await api().enrich_hypervisor(PROJECT, ip, type, user, pass, port);
     if (!res.ok) { showToast(`Ошибка API: ${res.error}`); return; }
+    pushUndoSnapshot();
     PROJECT = res.project;
     closeModal('modal-hypervisor');
     await refreshLayoutAndRender(true);
@@ -1325,6 +1649,7 @@ async function createNewEmptyProject() {
   selectedTableIds.clear();
   resetUndoHistory();
   document.getElementById('diff-banner').classList.add('hidden');
+  markProjectClean('', '');
   await refreshLayoutAndRender(false);
   openNetworkEditorModal('networks');
   showToast('Создана пустая схема — настройте сети и добавьте узлы');
@@ -2095,6 +2420,10 @@ window.__onScanDone = async function(res) {
   selectedTableIds.clear();
   resetUndoHistory();
   document.getElementById('diff-banner').classList.add('hidden');
+  CURRENT_PROJECT_PATH = '';
+  CURRENT_PROJECT_FORMAT = '';
+  CLEAN_PROJECT_SNAPSHOT = null;
+  setDirtyState(true);
   closeModal('modal-scan');
   await refreshLayoutAndRender(false);
   showToast(`Скан завершён: ${PROJECT.nodes.length} узлов за ${PROJECT.meta.scanSeconds} с`);
@@ -2172,6 +2501,7 @@ async function mergeProjectFile() {
 }
 
 async function importHtmlProject() {
+  document.getElementById('open-menu')?.classList.add('hidden');
   if (!api()) return;
   const res = await api().import_html_file();
   if (res.cancelled) return;
@@ -2182,11 +2512,14 @@ async function importHtmlProject() {
   selectedTableIds.clear();
   resetUndoHistory();
   document.getElementById('diff-banner').classList.add('hidden');
+  markProjectClean('', '');
+  if (res.recent) renderRecentProjects(res.recent);
   await refreshLayoutAndRender(false);
   showToast(`HTML импортирован для редактирования (${PROJECT.nodes.length} узлов)`);
 }
 
 async function openProjectFile() {
+  document.getElementById('open-menu')?.classList.add('hidden');
   if (!api()) return;
   const res = await api().open_project();
   if (res.cancelled) return;
@@ -2205,17 +2538,44 @@ async function openProjectFile() {
   selectedTableIds.clear();
   resetUndoHistory();
   document.getElementById('diff-banner').classList.add('hidden');
+  markProjectClean(res.importedHtml ? '' : (res.path || ''), res.importedHtml ? '' : 'json');
+  if (res.recent) renderRecentProjects(res.recent);
   await refreshLayoutAndRender(false);
   showToast(res.importedHtml ? `HTML импортирован (${PROJECT.nodes.length} узлов)` : `Проект открыт (${PROJECT.nodes.length} узлов)`);
 }
 
+async function quickSaveProject() {
+  document.getElementById('save-menu')?.classList.add('hidden');
+  if (!api() || !PROJECT) { showToast('Нет данных для сохранения'); return false; }
+  if (CURRENT_PROJECT_PATH && (CURRENT_PROJECT_FORMAT === 'json' || CURRENT_PROJECT_FORMAT === 'netmap')) {
+    const res = await api().save_project_direct(PROJECT, CURRENT_PROJECT_PATH, false);
+    if (res.needsPassword) {
+      openEncryptSaveModal();
+      return false;
+    }
+    if (res.error) { showToast(`Ошибка сохранения: ${res.error}`); return false; }
+    markProjectClean(res.path, res.encrypted ? 'netmap' : 'json');
+    renderAutosaveRecoveryBanner(null);
+    if (res.recent) renderRecentProjects(res.recent);
+    showToast(`Проект сохранён: ${res.path}`);
+    return true;
+  }
+  return await saveProjectFile(false);
+}
+
 async function saveProjectFile(stripCreds = false) {
   document.getElementById('save-menu').classList.add('hidden');
-  if (!api() || !PROJECT) { showToast('Нет данных для сохранения'); return; }
+  if (!api() || !PROJECT) { showToast('Нет данных для сохранения'); return false; }
   const res = await api().save_project(PROJECT, stripCreds);
-  if (res.cancelled) return;
-  if (res.error) { showToast(`Ошибка: ${res.error}`); return; }
+  if (res.cancelled) return false;
+  if (res.error) { showToast(`Ошибка: ${res.error}`); return false; }
+  if (!stripCreds) {
+    markProjectClean(res.path, 'json');
+    renderAutosaveRecoveryBanner(null);
+  }
+  if (res.recent) renderRecentProjects(res.recent);
   showToast(`Проект сохранён: ${res.path}`);
+  return true;
 }
 
 function openEncryptSaveModal() {
@@ -2235,14 +2595,33 @@ async function confirmMasterPassword() {
 
   if (pwdModalMode === 'encrypt') {
     const res = await api().save_project_encrypted(PROJECT, pwd);
-    if (!res.cancelled) showToast(res.error ? `Ошибка: ${res.error}` : `Зашифрованный проект сохранён: ${res.path}`);
+    if (!res.cancelled) {
+      if (res.error) {
+        showToast(`Ошибка: ${res.error}`);
+      } else {
+        markProjectClean(res.path, 'netmap');
+        renderAutosaveRecoveryBanner(null);
+        if (res.recent) renderRecentProjects(res.recent);
+        showToast(`Зашифрованный проект сохранён: ${res.path}`);
+        if (closeAfterEncryptSave) {
+          closeAfterEncryptSave = false;
+          await api().confirm_close_window(true);
+          return;
+        }
+      }
+    }
+    closeAfterEncryptSave = false;
   } else if (pwdModalMode === 'decrypt-open') {
     const res = await api().decrypt_pending_file(pwd, null, 'open');
     if (res.error) { showToast(`Ошибка: ${res.error}`); return; }
     PROJECT = res.project;
     LIVE_STATUS = {};
     DIFF_DATA = null;
+    selectedTableIds.clear();
+    resetUndoHistory();
     document.getElementById('diff-banner').classList.add('hidden');
+    markProjectClean(res.path || '', 'netmap');
+    if (res.recent) renderRecentProjects(res.recent);
     await refreshLayoutAndRender(false);
     showToast(`Зашифрованный проект открыт (${PROJECT.nodes.length} узлов)`);
   } else if (pwdModalMode === 'decrypt-diff') {
@@ -2252,9 +2631,14 @@ async function confirmMasterPassword() {
   } else if (pwdModalMode === 'decrypt-merge') {
     const res = await api().decrypt_pending_file(pwd, PROJECT, 'merge');
     if (res.error) { showToast(`Ошибка: ${res.error}`); return; }
+    pushUndoSnapshot();
     PROJECT = res.project;
     await refreshLayoutAndRender(true);
     showToast(`Объединено! +${res.added} узлов · Сети: ${(res.subnets || []).join(' + ')}`);
+  } else if (pwdModalMode === 'decrypt-autosave') {
+    const res = await api().restore_autosave(pwd);
+    if (res.error) { showToast(`Ошибка расшифровки черновика: ${res.error}`); return; }
+    await applyRestoredAutosave(res);
   }
 }
 
@@ -2303,10 +2687,34 @@ function svgToPngBase64(svgText, width, height, scale = 2) {
 
 window.addEventListener('pywebviewready', async () => {
   applyTheme('dark');
+  try {
+    const savedPref = localStorage.getItem('netmap_autosave_enabled');
+    AUTOSAVE_ENABLED = savedPref === null ? true : savedPref === '1';
+  } catch (_) {
+    AUTOSAVE_ENABLED = true;
+  }
+  const asToggle = document.getElementById('autosave-enabled-toggle');
+  if (asToggle) asToggle.checked = AUTOSAVE_ENABLED;
+
+  clearInterval(autosaveIntervalTimer);
+  autosaveIntervalTimer = setInterval(() => {
+    if (AUTOSAVE_ENABLED && IS_DIRTY && PROJECT) runAutosaveNow();
+  }, 30000);
+
   if (api()) {
+    await loadRecentProjects();
+    try {
+      const draftInfo = await api().get_autosave_info();
+      renderAutosaveRecoveryBanner(draftInfo);
+    } catch (_) {}
+
     const initial = await api().get_initial_project();
     if (initial) {
+      const initPath = await api().get_initial_project_path();
       PROJECT = initial;
+      const isJson = initPath && initPath.toLowerCase().endsWith('.json');
+      markProjectClean(isJson ? initPath : '', isJson ? 'json' : '');
+      await loadRecentProjects();
       await refreshLayoutAndRender(false);
     }
   }

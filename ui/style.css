@@ -348,5 +348,78 @@ table.inv-table tr:hover td { background: var(--background); }
   background: var(--card); color: var(--foreground); border: 1px solid var(--border); outline: none;
 }
 
+/* Dirty-State, Auto-Save Recovery & Recent Projects */
+.dirty-pill {
+  color: var(--chart-4) !important;
+  border-color: var(--chart-4) !important;
+  background: rgba(251, 191, 36, 0.12) !important;
+  font-weight: 600;
+}
+.btn-dirty {
+  border-color: var(--chart-4) !important;
+  color: var(--chart-4) !important;
+}
+.recovery-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 8px 14px; border-radius: 10px;
+  background: rgba(251, 191, 36, 0.12); border: 1px solid var(--chart-4);
+  font-size: 12px; flex-shrink: 0;
+}
+.dropdown-sep {
+  height: 1px; background: var(--border); margin: 4px 2px;
+}
+.dropdown-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 4px 10px 2px; font-size: 11px; font-weight: 600; color: var(--muted-foreground);
+}
+.dropdown-clear-btn {
+  border: none; background: transparent; color: var(--muted-foreground);
+  font-size: 10px; cursor: pointer; padding: 2px 4px; border-radius: 4px;
+}
+.dropdown-clear-btn:hover { color: var(--danger); background: var(--secondary); }
+.recent-menu-list {
+  display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow-y: auto;
+}
+.recent-menu-row {
+  display: flex; align-items: center; gap: 4px;
+}
+.recent-menu-row .dropdown-item {
+  flex: 1; min-width: 0; gap: 8px;
+}
+.recent-item-main {
+  display: flex; flex-direction: column; min-width: 0; overflow: hidden;
+}
+.recent-item-title {
+  font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.recent-item-sub {
+  font-size: 10px; color: var(--muted-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.recent-remove-btn {
+  border: none; background: transparent; color: var(--muted-foreground);
+  cursor: pointer; padding: 4px 6px; border-radius: 6px; font-size: 11px; flex-shrink: 0;
+}
+.recent-remove-btn:hover { color: var(--danger); background: var(--secondary); }
+
+.recent-box {
+  width: 100%; max-width: 680px; margin-top: 14px; text-align: left;
+  background: var(--background); border: 1px solid var(--border); border-radius: 12px;
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+}
+.recent-box-head {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 12px; font-weight: 600; color: var(--foreground);
+}
+.recent-list {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 8px;
+}
+.recent-card {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 10px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
+  cursor: pointer; transition: border-color 0.14s, background 0.14s; min-width: 0;
+}
+.recent-card:hover { border-color: var(--primary); background: var(--card-elev); }
+.recent-card.missing { opacity: 0.55; }
+
 .hidden { display: none !important; }
 .mono { font-family: ui-monospace, Consolas, monospace; }

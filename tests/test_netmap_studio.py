@@ -44,6 +44,7 @@ from netmap.layout import compute_layout
 from netmap.merger import ensure_project_subnets, merge_projects
 from netmap.pro_exporters import export_drawio, export_visio_vsdx, strip_passwords
 from netmap.scanner import _parse_cidrs
+from netmap.storage import AppStorage, MAX_RECENT_PROJECTS
 
 SAMPLE_JSON = os.path.join(ROOT, "examples", "network_10_222_sample.json")
 
@@ -316,6 +317,124 @@ class TestBackendEngines(unittest.TestCase):
         self.assertEqual(mv["affected"], 1)
 
 
+class TestStorageAndDirtyState(unittest.TestCase):
+    """Unit tests for Recent Projects, plain & encrypted Auto-Save drafts, direct save, and close guard."""
+
+    def test_recent_projects_add_dedup_cap_remove_clear(self):
+        with tempfile.TemporaryDirectory(prefix="nm_recent_") as tmp:
+            storage = AppStorage(data_dir=tmp)
+            paths = []
+            for i in range(MAX_RECENT_PROJECTS + 3):
+                p = os.path.join(tmp, f"proj_{i}.json")
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("{}")
+                paths.append(p)
+                proj = create_empty_project(f"Проект {i}", f"10.0.{i}.0/24")
+                storage.add_recent(p, proj)
+
+            rec = storage.list_recent()
+            self.assertEqual(len(rec), MAX_RECENT_PROJECTS)
+            self.assertEqual(rec[0]["title"], f"Проект {MAX_RECENT_PROJECTS + 2}")
+            self.assertTrue(rec[0]["exists"])
+
+            # Re-adding an existing path moves it to top without duplicating
+            storage.add_recent(paths[5], create_empty_project("Проект 5 Updated", "10.0.5.0/24"))
+            rec2 = storage.list_recent()
+            self.assertEqual(len(rec2), MAX_RECENT_PROJECTS)
+            self.assertEqual(rec2[0]["title"], "Проект 5 Updated")
+
+            # Remove single item and clear all
+            rec3 = storage.remove_recent(paths[5])
+            self.assertEqual(len(rec3), MAX_RECENT_PROJECTS - 1)
+            self.assertEqual(storage.clear_recent(), [])
+
+    def test_autosave_plain_and_encrypted_lifecycle(self):
+        with tempfile.TemporaryDirectory(prefix="nm_auto_") as tmp:
+            storage = AppStorage(data_dir=tmp)
+            proj = create_empty_project("Черновик ЦОД", "10.50.0.0/24")
+            proj["nodes"].append({
+                "id": "h_1", "ip": "10.50.0.10", "title": "srv1", "subtitle": "Server",
+                "category": "server", "creds": [{"label": "SSH", "user": "root", "pass": "Secr3t"}], "hidden": False,
+            })
+
+            # Plain autosave
+            saved = storage.save_autosave(proj, source_path=os.path.join(tmp, "dc.json"), is_encrypted=False)
+            self.assertTrue(saved["ok"])
+            info = storage.get_autosave_info()
+            self.assertIsNotNone(info)
+            self.assertEqual(info["title"], "Черновик ЦОД")
+            self.assertFalse(info["encrypted"])
+            restored = storage.load_autosave()
+            self.assertEqual(len(restored["project"]["nodes"]), 1)
+
+            # Encrypted autosave without password must skip (never dump plaintext!)
+            skipped = storage.save_autosave(proj, is_encrypted=True, password=None)
+            self.assertFalse(skipped["ok"])
+            self.assertTrue(skipped["skipped"])
+
+            # Encrypted autosave with password
+            enc_saved = storage.save_autosave(proj, source_path=os.path.join(tmp, "dc.netmap"), is_encrypted=True, password="VaultKey#1")
+            self.assertTrue(enc_saved["ok"])
+            self.assertFalse(os.path.isfile(storage.autosave_json_file))
+            enc_info = storage.get_autosave_info()
+            self.assertTrue(enc_info["encrypted"])
+            need_pwd = storage.load_autosave()
+            self.assertTrue(need_pwd["needsPassword"])
+            dec = storage.load_autosave(password="VaultKey#1")
+            self.assertEqual(dec["project"]["nodes"][0]["creds"][0]["pass"], "Secr3t")
+
+            storage.clear_autosave()
+            self.assertIsNone(storage.get_autosave_info())
+
+    def test_api_dirty_state_direct_save_and_close_guard(self):
+        with tempfile.TemporaryDirectory(prefix="nm_api_") as tmp:
+            api = app.NetMapAPI(storage_dir=tmp)
+
+            class _VisibleMockWin:
+                hidden = False
+                def __init__(self):
+                    self.titles = []
+                    self.evals = []
+                    self.destroyed = False
+                def set_title(self, t):
+                    self.titles.append(t)
+                def evaluate_js(self, code):
+                    self.evals.append(code)
+                def destroy(self):
+                    self.destroyed = True
+
+            win = _VisibleMockWin()
+            api.attach_window(win)
+
+            # Clean state allows close
+            self.assertTrue(api._on_window_closing())
+
+            # Dirty state updates window title with '*' and blocks close
+            st = api.set_dirty_state(True, "Схема филиала", "")
+            self.assertTrue(st["title"].startswith("* Схема филиала"))
+            self.assertIn(st["title"], win.titles)
+            self.assertFalse(api._on_window_closing())
+
+            # Direct JSON save updates recent list and clears autosave
+            proj = create_empty_project("Схема филиала", "192.168.50.0/24")
+            api.autosave_project(proj, "", False)
+            self.assertIsNotNone(api.get_autosave_info())
+
+            out_json = os.path.join(tmp, "branch.json")
+            res = api.save_project_direct(proj, out_json, False)
+            self.assertEqual(res["path"], out_json)
+            self.assertIsNone(api.get_autosave_info())
+            self.assertEqual(len(api.get_recent_projects()), 1)
+
+            # Open by path works directly
+            opened = api.open_project_by_path(out_json)
+            self.assertEqual(opened["project"]["meta"]["title"], "Схема филиала")
+
+            # Confirm close allows closing cleanly
+            api.confirm_close_window(clear_draft=True)
+            self.assertTrue(api._on_window_closing())
+
+
 class TestLiveWebView2Pipeline(unittest.TestCase):
     """End-to-end test inside real Edge WebView2: Open HTML, Import legacy HTML, Merge, Tabs, and PDF Export."""
 
@@ -330,7 +449,7 @@ legacy_html = r"c:\Users\Barkasov\Gemini\network_10_222.html"
 tar_html = r"c:\Users\Barkasov\Gemini\tar_nvup_network.html"
 tmp_dir = tempfile.mkdtemp(prefix="nm_e2e_")
 
-api = app.NetMapAPI()
+api = app.NetMapAPI(storage_dir=tmp_dir)
 win = webview.create_window("E2E", app.resource_path(os.path.join("ui", "index.html")), js_api=api, width=1360, height=840, hidden=True)
 api.attach_window(win)
 
@@ -340,7 +459,9 @@ def run():
         # 1. Mock OpenFileDialog returning network_10_222.html and click openProjectFile() from JS!
         orig_dialog = win.create_file_dialog
         selected = [legacy_html]
+        dialog_calls = [0]
         def fake_dialog(dialog_type, directory="", allow_multiple=False, save_filename="", file_types=()):
+            dialog_calls[0] += 1
             for ft in file_types:
                 webview.util.parse_file_type(ft)
             return (selected[0],)
@@ -353,6 +474,8 @@ def run():
             "nodes: PROJECT ? PROJECT.nodes.length : 0,"
             "svgNodes: document.querySelectorAll('.node-group').length,"
             "title: document.getElementById('proj-title').textContent,"
+            "isDirty: IS_DIRTY,"
+            "recentCount: RECENT_PROJECTS.length,"
             "uplinkLabels: (LAYOUT && LAYOUT.uplinks || []).map(u => u.label),"
             "scrollW: document.documentElement.scrollWidth,"
             "innerW: window.innerWidth,"
@@ -360,11 +483,13 @@ def run():
             "})"
         ))
         assert state1["nodes"] == 58 and state1["svgNodes"] == 58, f"openProjectFile HTML failed: {state1}"
+        assert state1["isDirty"] is False, f"Newly opened project should be clean: {state1}"
+        assert state1["recentCount"] >= 1, f"Recent projects not recorded: {state1}"
         assert any("p19" in u and "p22" in u for u in state1["uplinkLabels"]), f"Wrong uplink labels: {state1['uplinkLabels']}"
         assert state1["scrollW"] <= state1["innerW"] + 2, f"Horizontal overflow! scrollW={state1['scrollW']} > innerW={state1['innerW']}"
         assert state1["inspectorRight"] <= state1["innerW"] + 2, f"Inspector clipped! right={state1['inspectorRight']} > innerW={state1['innerW']}"
 
-        # 2. Test live node editing, duplication, network editing, uplink editing, and Undo/Redo inside WebView2!
+        # 2. Test live node editing, dirty indicator (*), autosave, direct Ctrl+S save, and Undo/Redo inside WebView2!
         win.evaluate_js('''
             (async () => {
                 // Edit first non-switch node via Inspector form
@@ -386,15 +511,22 @@ def run():
                 document.getElementById('net-create-sw').checked = true;
                 await saveNetworkForm();
                 closeModal('modal-network-editor');
+
+                // Trigger autosave immediately
+                await runAutosaveNow();
             })()
         ''')
-        time.sleep(1.5)
+        time.sleep(1.6)
         edit_state = json.loads(win.evaluate_js(
             "JSON.stringify({"
             "nodes: PROJECT.nodes.length,"
             "hasEdited: PROJECT.nodes.some(n => n.title === 'edited-host-e2e' && n.mac === 'AA:BB:CC:11:22:33' && n.ports.length === 2),"
             "subnets: getAllSubnets(),"
             "undoLen: UNDO_STACK.length,"
+            "isDirty: IS_DIRTY,"
+            "titleText: document.getElementById('proj-title').textContent,"
+            "dirtyBadgeVisible: !document.getElementById('proj-dirty-badge').classList.contains('hidden'),"
+            "autosaveBadgeText: document.getElementById('proj-autosave-badge').textContent,"
             "scrollW: document.documentElement.scrollWidth,"
             "innerW: window.innerWidth"
             "})"
@@ -403,13 +535,44 @@ def run():
         assert edit_state["hasEdited"], f"Node edit did not persist: {edit_state}"
         assert "192.168.55.0/24" in edit_state["subnets"], f"New network missing: {edit_state}"
         assert edit_state["undoLen"] >= 3, f"Undo stack not populated: {edit_state}"
+        assert edit_state["isDirty"] is True and edit_state["dirtyBadgeVisible"], f"Dirty indicator not active: {edit_state}"
+        assert edit_state["titleText"].startswith("* "), f"Title missing '*' prefix: {edit_state}"
+        assert "Автосохр." in edit_state["autosaveBadgeText"], f"Autosave badge missing: {edit_state}"
+        assert api.get_autosave_info() is not None, "Autosave draft not written to disk"
         assert edit_state["scrollW"] <= edit_state["innerW"] + 2, f"Overflow after edits: {edit_state}"
 
-        # Undo adding the new network and verify node count reverts from 60 -> 59
+        # Test quickSaveProject() -> first save opens dialog, clears dirty & autosave; second edit + quickSave saves directly without dialog!
+        saved_json_path = os.path.join(tmp_dir, "e2e_saved.json")
+        selected[0] = saved_json_path
+        before_calls = dialog_calls[0]
+        win.evaluate_js("quickSaveProject()")
+        time.sleep(0.8)
+        after_save1 = json.loads(win.evaluate_js(
+            "JSON.stringify({isDirty: IS_DIRTY, path: CURRENT_PROJECT_PATH, title: document.getElementById('proj-title').textContent})"
+        ))
+        assert dialog_calls[0] == before_calls + 1, "First save should open Save As dialog"
+        assert after_save1["isDirty"] is False and not after_save1["title"].startswith("* "), f"Still dirty after save: {after_save1}"
+        assert os.path.isfile(saved_json_path) and api.get_autosave_info() is None, "Saved file missing or autosave not cleared"
+
+        # Undo adding the new network -> becomes dirty again, verify node count reverts from 60 -> 59, then direct save without dialog!
         win.evaluate_js("undoProject()")
         time.sleep(0.8)
-        after_undo = json.loads(win.evaluate_js("JSON.stringify({nodes: PROJECT.nodes.length, subnets: getAllSubnets()})"))
+        after_undo = json.loads(win.evaluate_js("JSON.stringify({nodes: PROJECT.nodes.length, subnets: getAllSubnets(), isDirty: IS_DIRTY})"))
         assert after_undo["nodes"] == 59 and "192.168.55.0/24" not in after_undo["subnets"], f"Undo failed: {after_undo}"
+        assert after_undo["isDirty"] is True, f"Undo from saved state should mark dirty: {after_undo}"
+
+        calls_before_direct = dialog_calls[0]
+        win.evaluate_js("quickSaveProject()")
+        time.sleep(0.6)
+        assert dialog_calls[0] == calls_before_direct, "Direct save should NOT open a file dialog!"
+        assert json.loads(win.evaluate_js("JSON.stringify(IS_DIRTY)")) is False, "Direct save did not clear dirty state"
+
+        # Verify close confirmation modal opens cleanly via __onCloseRequested()
+        win.evaluate_js("window.__onCloseRequested()")
+        time.sleep(0.2)
+        modal_vis = win.evaluate_js("!document.getElementById('modal-unsaved').classList.contains('hidden')")
+        assert modal_vis is True, "Unsaved confirmation modal did not open"
+        win.evaluate_js("closeModal('modal-unsaved')")
 
         # 3. Test importHtmlProject() button on tar_nvup_network.html (if present)
         if os.path.isfile(tar_html):
